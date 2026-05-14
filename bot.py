@@ -3,6 +3,7 @@ from telebot import types
 import json
 import random
 import os
+import threading
 from datetime import datetime, timedelta
 
 TOKEN = os.environ.get('TELEGRAM_BOT_TOKEN', '7647103392:AAHpBrH64oLebAfZ8vgovS6lwtjqES4iZeU')
@@ -43,6 +44,7 @@ WEAPON_DEFS = {
                 "name": "AOE Удар",
                 "damage": 80,
                 "has_reticule": True,
+                "cooldown_seconds": 30,
                 "description": "Мощный удар по площади с наведением цели.",
             }
         },
@@ -64,17 +66,18 @@ ITEM_DEFS = {
     },
     "Paper Man": {
         "type": "weapon_slot_item",
-        "buff_damage": 5,
-        "buff_speed": 10,
+        "buff_damage_pct": 1,
+        "buff_speed_pct": 1,
+        "max_buff_pct": 20,
         "description": (
-            "Бумажный человек. В специальном слоте оружия:\n"
-            "• +5 к урону за каждого\n"
-            "• +10% к скорости бега за каждого"
+            "Бумажный человек. В специальном слоте оружия Flag of Command:\n"
+            "• +1% к дополнительному урону за каждого (макс. 20%)\n"
+            "• +1% к скорости бега за каждого (макс. 20%)"
         ),
     },
 }
 
-SLEEPWALKING_DURATION_SEC = 120
+SLEEPWALKING_DURATION_SEC = 10
 
 SLEEPWALKING_FRAMES = [
     "🌙 {name} медленно бредёт, словно во сне...",
@@ -165,6 +168,7 @@ def get_player_state(state, player_name):
     ps.setdefault("inventory", [])
     ps.setdefault("weapon", None)
     ps.setdefault("location", "Школьная библиотека")
+    ps.setdefault("skill_cooldowns", {})
     return ps
 
 
@@ -225,18 +229,17 @@ def get_weapon_damage(ps):
 
     wdef = WEAPON_DEFS.get(w.get("name", ""), {})
 
-    # --- FIX 6: сломанное оружие — 10 урона, без бафов ---
     if w.get("durability", 100) <= 0:
         return wdef.get("broken_damage", 10)
 
     base = wdef.get("base_damage", 10)
 
-    # Бафы от Paper Man (только если оружие не сломано)
     slot = w.get("special_slot", [])
     pm_count = slot.count("Paper Man")
-    pm_buff = pm_count * ITEM_DEFS["Paper Man"]["buff_damage"]
+    pm_def = ITEM_DEFS["Paper Man"]
+    buff_pct = min(pm_count * pm_def["buff_damage_pct"], pm_def["max_buff_pct"])
 
-    return base + pm_buff
+    return int(base * (1 + buff_pct / 100))
 
 
 def get_speed_buff(ps):
@@ -246,7 +249,8 @@ def get_speed_buff(ps):
         return 0
     slot = w.get("special_slot", [])
     pm_count = slot.count("Paper Man")
-    return pm_count * ITEM_DEFS["Paper Man"]["buff_speed"]
+    pm_def = ITEM_DEFS["Paper Man"]
+    return min(pm_count * pm_def["buff_speed_pct"], pm_def["max_buff_pct"])
 
 
 def can_use_skills(ps):
@@ -265,8 +269,59 @@ def can_use_skills(ps):
 
 def should_show_reticule(ps):
     """Показывать ли AOE reticule."""
-    # --- FIX 3 + FIX 6: скрыт в Ghost State и при сломанном оружии ---
     return can_use_skills(ps)
+
+
+def is_skill_on_cooldown(ps, skill_id):
+    """Проверить, находится ли навык на кулдауне."""
+    cds = ps.get("skill_cooldowns", {})
+    exp = cds.get(skill_id)
+    if not exp:
+        return False
+    return datetime.now() < datetime.fromisoformat(exp)
+
+
+def get_skill_cooldown_remaining(ps, skill_id):
+    """Оставшееся время кулдауна в секундах (0 если не на кулдауне)."""
+    cds = ps.get("skill_cooldowns", {})
+    exp = cds.get(skill_id)
+    if not exp:
+        return 0
+    remaining = (datetime.fromisoformat(exp) - datetime.now()).total_seconds()
+    return max(0, int(remaining))
+
+
+def tick_cooldowns(ps):
+    """Очистить истёкшие кулдауны."""
+    cds = ps.get("skill_cooldowns", {})
+    now = datetime.now()
+    expired = [sid for sid, exp in cds.items()
+               if now >= datetime.fromisoformat(exp)]
+    for sid in expired:
+        del cds[sid]
+
+
+def _schedule_cooldown_notification(chat_id, player_name, skill_name, delay_seconds):
+    """Запланировать автоматическое открытие слота оружия после окончания кулдауна."""
+    def notify():
+        try:
+            state = load_game_state()
+            ps = get_player_state(state, player_name)
+            tick_cooldowns(ps)
+            save_game_state(state)
+            markup = build_weapon_slot_markup(ps)
+            bot.send_message(
+                chat_id,
+                f"⏰ Кулдаун навыка «{skill_name}» закончился!\n"
+                "Навык снова доступен.",
+                reply_markup=markup,
+            )
+        except Exception as e:
+            print(f"[ERROR] cooldown notification: {e}")
+
+    timer = threading.Timer(delay_seconds, notify)
+    timer.daemon = True
+    timer.start()
 
 
 # ==============================================================
@@ -278,15 +333,20 @@ def get_terrain(location):
 
 
 def can_cross_terrain(from_loc, to_loc, ps):
-    """--- FIX 1: Ghost State позволяет пересечь границу воды/суши ---"""
+    """Ghost State позволяет пересечь границу воды/суши."""
     ft = get_terrain(from_loc)
     tt = get_terrain(to_loc)
 
     if ft == tt:
         return True
+    # water_border ↔ land: всегда можно (подойти к берегу)
+    # water_border ↔ water: только в Ghost State (пересечь границу)
     if "water_border" in (ft, tt):
+        other = tt if ft == "water_border" else ft
+        if other == "water":
+            return has_ghost_state(ps)
         return True
-    # Прямое перемещение вода↔суша
+    # Прямое перемещение вода↔суша — только Ghost State
     if {ft, tt} == {"water", "land"}:
         return has_ghost_state(ps)
     return True
@@ -328,17 +388,24 @@ def build_weapon_slot_markup(ps):
     if can_use_skills(ps):
         wdef = WEAPON_DEFS.get(w["name"], {})
         for sid, sdata in wdef.get("skills", {}).items():
-            prefix = "🎯 " if should_show_reticule(ps) and sdata.get("has_reticule") else ""
-            markup.add(types.InlineKeyboardButton(
-                f"{prefix}{sdata['name']} (урон: {sdata['damage']})",
-                callback_data=f"skill_{sid}",
-            ))
+            cd_remaining = get_skill_cooldown_remaining(ps, sid)
+            if cd_remaining > 0:
+                markup.add(types.InlineKeyboardButton(
+                    f"⏳ {sdata['name']} (кулдаун: {cd_remaining} сек)",
+                    callback_data=f"skill_{sid}",
+                ))
+            else:
+                prefix = "🎯 " if should_show_reticule(ps) and sdata.get("has_reticule") else ""
+                markup.add(types.InlineKeyboardButton(
+                    f"{prefix}{sdata['name']} (урон: {sdata['damage']})",
+                    callback_data=f"skill_{sid}",
+                ))
     else:
         reason = ""
         if dur <= 0:
             reason = " (оружие сломано)"
         elif has_ghost_state(ps):
-            reason = " (Ghost State)"
+            reason = " (Ghost State — AOE reticule скрыт)"
         markup.add(types.InlineKeyboardButton(
             f"🚫 Навыки недоступны{reason}",
             callback_data="no_skills",
@@ -352,7 +419,7 @@ def build_weapon_slot_markup(ps):
 
 
 def format_buff_description(ps):
-    """--- FIX 5: описание бафов от Paper Man в спец. слоте ---"""
+    """Описание бафов от Paper Man в спец. слоте."""
     w = ps.get("weapon")
     if not w:
         return "Нет экипированного оружия."
@@ -364,24 +431,27 @@ def format_buff_description(ps):
         return "📜 Специальный слот пуст.\nПоместите Paper Man через /slot_add для получения бафов."
 
     broken = w.get("durability", 100) <= 0
-    lines = [f"📜 Paper Man в спец. слоте: ×{pm_count}"]
+    pm_def = ITEM_DEFS["Paper Man"]
+    total_dmg_pct = min(pm_count * pm_def["buff_damage_pct"], pm_def["max_buff_pct"])
+    total_spd_pct = min(pm_count * pm_def["buff_speed_pct"], pm_def["max_buff_pct"])
 
-    total_dmg = pm_count * ITEM_DEFS["Paper Man"]["buff_damage"]
-    total_spd = pm_count * ITEM_DEFS["Paper Man"]["buff_speed"]
+    lines = [f"📜 Paper Man в спец. слоте оружия {w['name']}: ×{pm_count}"]
+    lines.append(f"За каждого Paper Man: +{pm_def['buff_damage_pct']}% к доп. урону, "
+                 f"+{pm_def['buff_speed_pct']}% к скорости бега (макс. {pm_def['max_buff_pct']}%)")
 
     if broken:
         lines.append("⚠️ Оружие сломано — бафы от Paper Man НЕ действуют!")
-        lines.append(f"  ├ +{total_dmg} к урону (НЕ АКТИВНО)")
-        lines.append(f"  └ +{total_spd}% к скорости бега (НЕ АКТИВНО)")
+        lines.append(f"  ├ +{total_dmg_pct}% к доп. урону (НЕ АКТИВНО)")
+        lines.append(f"  └ +{total_spd_pct}% к скорости бега (НЕ АКТИВНО)")
     else:
-        lines.append(f"  ├ +{total_dmg} к урону")
-        lines.append(f"  └ +{total_spd}% к скорости бега")
+        lines.append(f"  ├ +{total_dmg_pct}% к доп. урону")
+        lines.append(f"  └ +{total_spd_pct}% к скорости бега")
 
     for i in range(pm_count):
         if broken:
-            lines.append(f"  [{i+1}] Paper Man — {ITEM_DEFS['Paper Man']['description']} (НЕ АКТИВНО)")
+            lines.append(f"  [{i+1}] Paper Man — {pm_def['description']} (НЕ АКТИВНО)")
         else:
-            lines.append(f"  [{i+1}] Paper Man — {ITEM_DEFS['Paper Man']['description']}")
+            lines.append(f"  [{i+1}] Paper Man — {pm_def['description']}")
 
     return "\n".join(lines)
 
@@ -701,8 +771,15 @@ def handle_use(message):
                     "👻 Вы в призрачном состоянии!\n"
                     "• Можете проходить сквозь границу воды и суши.\n"
                     "• Навыки оружия (AOE reticule) скрыты.\n"
-                    "• После окончания — состояние сонной ходьбы.",
+                    "• После окончания — состояние сонной ходьбы (10 сек).",
                 )
+                if ps.get("weapon"):
+                    markup = build_weapon_slot_markup(ps)
+                    bot.send_message(
+                        message.chat.id,
+                        "🔒 Слот оружия обновлён — навыки и AOE reticule скрыты:",
+                        reply_markup=markup,
+                    )
         elif item_def["type"] == "weapon_slot_item":
             bot.send_message(
                 message.chat.id,
@@ -810,7 +887,7 @@ def handle_weapon(message):
         if spd > 0:
             lines.append(f"🏃 Скорость: +{spd}%")
         if dur <= 0:
-            lines.append("\n⚠️ Оружие сломано!")
+            lines.append("\n⚠️ Оружие сломано, но остаётся в руках!")
             lines.append("• Урон: 10 (фиксированный)")
             lines.append("• Навыки недоступны")
             lines.append("• Бафы от Paper Man не действуют")
@@ -1005,19 +1082,21 @@ def handle_attack(message):
             broken = w.get("durability", 100) <= 0
             if broken:
                 lines.append(f"💔 Оружие сломано — фиксированный урон: {dmg}")
+                lines.append("⚔️ Оружие остаётся в руках персонажа")
                 lines.append("🚫 Навыки недоступны")
                 lines.append("🚫 Бафы от Paper Man не действуют")
             else:
                 lines.append(f"⚔️ Урон: {dmg} ({w['name']})")
                 pm_count = w.get("special_slot", []).count("Paper Man")
                 if pm_count > 0:
-                    lines.append(f"📜 Бафф Paper Man: +{pm_count * ITEM_DEFS['Paper Man']['buff_damage']} к урону")
+                    pm_def = ITEM_DEFS["Paper Man"]
+                    buff_pct = min(pm_count * pm_def["buff_damage_pct"], pm_def["max_buff_pct"])
+                    lines.append(f"📜 Бафф Paper Man: +{buff_pct}% к урону")
 
-                # Уменьшить прочность
                 w["durability"] = max(0, w["durability"] - 5)
                 if w["durability"] <= 0:
                     lines.append("\n💔 Оружие сломалось!")
-                    lines.append("Теперь: 10 урона, без навыков, без бафов от Paper Man.")
+                    lines.append("⚔️ Оружие остаётся в руках — 10 урона, без навыков, без бафов.")
         else:
             lines.append(f"👊 Урон голыми руками: {dmg}")
 
@@ -1072,30 +1151,50 @@ def handle_skill(message):
             return
 
         sdata = skills[skill_id]
+
+        if is_skill_on_cooldown(ps, skill_id):
+            remaining = get_skill_cooldown_remaining(ps, skill_id)
+            bot.send_message(
+                message.chat.id,
+                f"⏳ Навык «{sdata['name']}» на кулдауне! Осталось: {remaining} сек.",
+            )
+            _send_effect_messages(message.chat.id, effect_msgs)
+            return
+
         dmg = sdata["damage"]
 
-        # Бафы Paper Man
         pm_count = w.get("special_slot", []).count("Paper Man")
-        pm_buff = pm_count * ITEM_DEFS["Paper Man"]["buff_damage"]
+        pm_def = ITEM_DEFS["Paper Man"]
+        buff_pct = min(pm_count * pm_def["buff_damage_pct"], pm_def["max_buff_pct"])
+        pm_buff = int(dmg * buff_pct / 100)
         total_dmg = dmg + pm_buff
 
         lines = [f"💥 {player_name} использует «{sdata['name']}»!"]
 
-        # --- FIX 3: AOE reticule показывается только когда навыки доступны ---
         if sdata.get("has_reticule") and should_show_reticule(ps):
             lines.append("🎯 AOE Reticule — наведение на цель...")
 
         lines.append(f"⚔️ Урон: {total_dmg} (база: {dmg} + бафф: {pm_buff})")
 
-        # Уменьшить прочность
         w["durability"] = max(0, w["durability"] - 10)
         if w["durability"] <= 0:
             lines.append("\n💔 Оружие сломалось после использования навыка!")
-            lines.append("Теперь: 10 урона, без навыков, без бафов от Paper Man.")
+            lines.append("⚔️ Оружие остаётся в руках — 10 урона, без навыков, без бафов.")
+
+        cooldown_sec = sdata.get("cooldown_seconds", 0)
+        if cooldown_sec > 0:
+            cd_expires = (datetime.now() + timedelta(seconds=cooldown_sec)).isoformat()
+            ps.setdefault("skill_cooldowns", {})[skill_id] = cd_expires
+            lines.append(f"\n⏳ Кулдаун навыка: {cooldown_sec} сек.")
 
         save_game_state(state)
         _send_effect_messages(message.chat.id, effect_msgs)
         bot.send_message(message.chat.id, "\n".join(lines))
+
+        if cooldown_sec > 0:
+            _schedule_cooldown_notification(
+                message.chat.id, player_name, sdata["name"], cooldown_sec,
+            )
     except Exception as e:
         bot.send_message(message.chat.id, f"⚠️ Ошибка: {e}")
 
@@ -1220,9 +1319,18 @@ def cb_use_skill(call):
             bot.answer_callback_query(call.id, "Навык не найден.")
             return
 
+        if is_skill_on_cooldown(ps, skill_id):
+            remaining = get_skill_cooldown_remaining(ps, skill_id)
+            bot.answer_callback_query(
+                call.id, f"Кулдаун! Осталось: {remaining} сек.",
+            )
+            return
+
         dmg = sdata["damage"]
         pm_count = w.get("special_slot", []).count("Paper Man")
-        pm_buff = pm_count * ITEM_DEFS["Paper Man"]["buff_damage"]
+        pm_def = ITEM_DEFS["Paper Man"]
+        buff_pct = min(pm_count * pm_def["buff_damage_pct"], pm_def["max_buff_pct"])
+        pm_buff = int(dmg * buff_pct / 100)
         total = dmg + pm_buff
 
         lines = [f"💥 {player_name} использует «{sdata['name']}»!"]
@@ -1233,10 +1341,22 @@ def cb_use_skill(call):
         w["durability"] = max(0, w["durability"] - 10)
         if w["durability"] <= 0:
             lines.append("\n💔 Оружие сломалось!")
+            lines.append("⚔️ Оружие остаётся в руках — 10 урона, без навыков, без бафов.")
+
+        cooldown_sec = sdata.get("cooldown_seconds", 0)
+        if cooldown_sec > 0:
+            cd_expires = (datetime.now() + timedelta(seconds=cooldown_sec)).isoformat()
+            ps.setdefault("skill_cooldowns", {})[skill_id] = cd_expires
+            lines.append(f"\n⏳ Кулдаун: {cooldown_sec} сек.")
 
         save_game_state(state)
         bot.answer_callback_query(call.id)
         bot.send_message(call.message.chat.id, "\n".join(lines))
+
+        if cooldown_sec > 0:
+            _schedule_cooldown_notification(
+                call.message.chat.id, player_name, sdata["name"], cooldown_sec,
+            )
     except Exception as e:
         bot.answer_callback_query(call.id, f"Ошибка: {e}")
 
@@ -1263,10 +1383,12 @@ def cb_basic_attack(call):
             broken = w.get("durability", 100) <= 0
             if broken:
                 lines.append("💔 Оружие сломано — фиксированный урон.")
+                lines.append("⚔️ Оружие остаётся в руках персонажа.")
             else:
                 w["durability"] = max(0, w["durability"] - 5)
                 if w["durability"] <= 0:
                     lines.append("\n💔 Оружие сломалось!")
+                    lines.append("⚔️ Оружие остаётся в руках — 10 урона, без навыков, без бафов.")
 
         save_game_state(state)
         bot.answer_callback_query(call.id)
